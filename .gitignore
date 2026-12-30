@@ -1,9 +1,5 @@
-# Android Studio / IntelliJ local caches & workspace state
-.idea/caches/
-.idea/shelf/
-.idea/workspace.xml
-.idea/libraries/
-.idea/assetWizardSettings.xml
+# Android Studio / IntelliJ project files
+.idea/
 
 # APK / signing artifacts
 *.apk
