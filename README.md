@@ -40,3 +40,11 @@ Run from anywhere via symlink:
 ln -sf /path/to/Data/apk_scan.sh ~/.local/bin/apk_scan
 apk_scan ~/Downloads/app.apk
 ```
+
+## Acknowledgments
+
+The report layout and section terminology were inspired by [Katastima/apkscanner](https://codeberg.org/Katastima/apkscanner). All code in this repository is independently implemented using Bash, `aapt2`/`aapt`, `apksigner`, and `openssl`, and no code or datasets from Katastima are included.
+
+## License
+
+This project is licensed under the GNU General Public License v3.0 — see the [LICENSE](LICENSE) file for details.
