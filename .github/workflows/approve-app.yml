@@ -1,0 +1,152 @@
+name: Approve & Publish App Metadata
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: approve-app-store
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Generate Metadata & Publish to Catalog
+    if: >-
+      (github.event.label.name == 'approve' ||
+       github.event.label.name == 'approved') &&
+      (contains(github.event.issue.labels.*.name, 'app-submission') ||
+       contains(github.event.issue.body, '### APK Download URL')) &&
+      !contains(github.event.issue.labels.*.name, 'published')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Verify maintainer permission
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              username: context.actor,
+            });
+            const allowed = ['admin', 'maintain', 'write'];
+            if (!allowed.includes(data.permission)) {
+              core.setFailed(`User @${context.actor} does not have permission to approve apps (level: ${data.permission}).`);
+            }
+
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Verify environment
+        run: |
+          if [ -z "${ANDROID_HOME:-}" ] && [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+            echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          fi
+          chmod +x apk_scan.sh
+
+      - name: Generate app metadata, extract logo, and update catalog
+        id: approve
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.event.repository.default_branch }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          python3 .github/scripts/store_bot.py approve --comment-out /tmp/approve_comment.md
+
+      - name: Commit and push metadata
+        if: steps.approve.outputs.status == 'ok' && steps.approve.outputs.changed == 'true'
+        env:
+          APP_NAME: ${{ steps.approve.outputs.app_name }}
+          APP_VERSION: ${{ steps.approve.outputs.version_name }}
+          PKG_ID: ${{ steps.approve.outputs.package_id }}
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apps/
+          if git diff --cached --quiet; then
+            echo "No metadata changes to commit."
+            exit 0
+          fi
+          git commit -m "Publish ${APP_NAME} (${PKG_ID}) v${APP_VERSION} (#${ISSUE_NUM})"
+          git push origin "HEAD:${DEFAULT_BRANCH}"
+
+      - name: Comment approval result on issue
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('/tmp/approve_comment.md')) return;
+            const body = fs.readFileSync('/tmp/approve_comment.md', 'utf8');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      - name: Mark issue as published and close
+        if: steps.approve.outputs.status == 'ok'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            try {
+              await github.rest.issues.getLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: 'published',
+              });
+            } catch (err) {
+              if (err.status === 404) {
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: 'published',
+                  color: '0e8a16',
+                  description: 'Approved and published to apps/ catalog',
+                });
+              }
+            }
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              labels: ['published'],
+            });
+
+            for (const label of ['needs-review', 'scan-failed']) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.issue.number,
+                  name: label,
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
+
+            await github.rest.issues.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              state: 'closed',
+              state_reason: 'completed',
+            });
+
+      - name: Fail job if approval failed
+        if: steps.approve.outputs.status != 'ok'
+        run: exit 1

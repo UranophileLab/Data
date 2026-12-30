@@ -1,0 +1,116 @@
+name: Submit App
+description: Submit an Android APK to the App Store for security scanning and review
+title: "[App]: <App Name>"
+labels: ["app-submission"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit your Android app using the form below.
+        When you open this issue, our bot will **automatically download and scan the APK** using `apk_scan.sh` and post a security report.
+        Once a maintainer reviews the report and adds the **`approve`** (or **`approved`**) label, the app metadata and catalog (`apps/index.json`) will be generated automatically.
+
+  - type: input
+    id: apk_url
+    attributes:
+      label: APK Download URL
+      description: Direct HTTPS download link to the `.apk` file (e.g., a GitHub Release asset URL). For automatic total download tracking, use a GitHub Release URL.
+      placeholder: https://github.com/owner/repo/releases/download/v1.0.0/app-release.apk
+    validations:
+      required: true
+
+  - type: input
+    id: app_name
+    attributes:
+      label: App Name
+      description: Optional display name override. Leave blank to auto-detect from the APK manifest.
+      placeholder: My Awesome App
+    validations:
+      required: false
+
+  - type: input
+    id: logo_url
+    attributes:
+      label: Logo / Icon URL
+      description: Optional direct HTTPS link to a PNG, WebP, or JPG app logo. Leave blank to auto-extract the launcher icon from the APK.
+      placeholder: https://example.com/icon.png
+    validations:
+      required: false
+
+  - type: input
+    id: developer
+    attributes:
+      label: Developer / Publisher
+      description: Optional developer or organization name. Leave blank to use your GitHub username.
+      placeholder: Jane Doe / Acme Apps
+    validations:
+      required: false
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      description: Select the best category for your app.
+      options:
+        - Utilities
+        - Productivity
+        - Communication
+        - Media & Entertainment
+        - Photography
+        - Developer Tools
+        - Finance
+        - Education
+        - Games
+        - Health & Fitness
+        - Security & Privacy
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Describe what your app does and any important release notes.
+      placeholder: A fast, lightweight, open-source app that...
+    validations:
+      required: true
+
+  - type: input
+    id: website
+    attributes:
+      label: Website / Homepage URL
+      description: Optional HTTPS link to the app's website.
+      placeholder: https://example.com
+    validations:
+      required: false
+
+  - type: input
+    id: source_url
+    attributes:
+      label: Source Code URL
+      description: Optional HTTPS link to the app's source repository.
+      placeholder: https://github.com/owner/repo
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshot URLs
+      description: Optional direct HTTPS image URLs, one per line.
+      placeholder: |
+        https://example.com/screen1.png
+        https://example.com/screen2.png
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Submission Checklist
+      options:
+        - label: I confirm this APK is signed, safe to distribute, and I have permission to publish it.
+          required: true
+        - label: The APK URL is a direct HTTPS download link (not a web page).
+          required: true

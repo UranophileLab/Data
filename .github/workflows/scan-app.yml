@@ -1,0 +1,116 @@
+name: Scan Submitted App
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: scan-issue-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Download & Scan APK
+    if: >-
+      (contains(github.event.issue.labels.*.name, 'app-submission') ||
+       contains(github.event.issue.body, '### APK Download URL')) &&
+      !(contains(github.event.issue.labels.*.name, 'app-update') &&
+        github.event.action == 'opened') &&
+      !contains(github.event.issue.labels.*.name, 'published')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Android build-tools and Java are available
+        run: |
+          echo "Checking Android SDK build-tools..."
+          if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
+            echo "Found ANDROID_HOME=$ANDROID_HOME"
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "$ANDROID_SDK_ROOT/build-tools" ]; then
+            echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          else
+            echo "::error::Android SDK build-tools not found on runner."
+            exit 1
+          fi
+          command -v java >/dev/null
+          command -v openssl >/dev/null
+          command -v python3 >/dev/null
+          command -v curl >/dev/null
+          chmod +x apk_scan.sh
+
+      - name: Scan submitted APK
+        id: scan
+        env:
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          python3 .github/scripts/store_bot.py scan --comment-out /tmp/scan_comment.md
+
+      - name: Post scan report comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('/tmp/scan_comment.md', 'utf8');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      - name: Update issue labels
+        uses: actions/github-script@v7
+        env:
+          SCAN_STATUS: ${{ steps.scan.outputs.status }}
+        with:
+          script: |
+            const status = process.env.SCAN_STATUS;
+            const addLabel = status === 'ok' ? 'needs-review' : 'scan-failed';
+            const removeLabel = status === 'ok' ? 'scan-failed' : 'needs-review';
+            const color = status === 'ok' ? 'fbca04' : 'd73a4a';
+            const desc = status === 'ok'
+              ? 'Scan complete, awaiting maintainer approval'
+              : 'APK download or scan failed';
+
+            try {
+              await github.rest.issues.getLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: addLabel,
+              });
+            } catch (err) {
+              if (err.status === 404) {
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: addLabel,
+                  color,
+                  description: desc,
+                });
+              }
+            }
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              labels: [addLabel],
+            });
+
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                name: removeLabel,
+              });
+            } catch (err) {
+              if (err.status !== 404) throw err;
+            }

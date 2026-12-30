@@ -41,6 +41,57 @@ ln -sf /path/to/Data/apk_scan.sh ~/.local/bin/apk_scan
 apk_scan ~/Downloads/app.apk
 ```
 
+## App Store GitHub Actions Automation
+
+This repository includes a complete GitHub Actions pipeline to run an APK app store using Issues as submissions and `apps/` JSON files as the client API:
+
+1. **Submit an app** using the **Submit App** issue template (`.github/ISSUE_TEMPLATE/submit-app.yml`).
+2. **Automatic Scan** (`.github/workflows/scan-app.yml`): Triggered when a submission issue is opened, edited, or reopened. Downloads the APK safely, runs `apk_scan.sh`, and posts a formatted security report comment (adding the `needs-review` label).
+3. **Approve & Publish** (`.github/workflows/approve-app.yml`): When a maintainer adds the **`approve`** (or **`approved`**) label, the bot verifies the APK SHA-256 matches the scanned report, extracts the app logo (or uses the provided Logo URL), fetches total downloads from GitHub Releases (if applicable), writes:
+   - `apps/<package_id>/metadata.json` (full app metadata)
+   - `apps/<package_id>/icon.<ext>` (app logo)
+   - `apps/index.json` (store catalog for client apps)
+   Then it commits & pushes the changes, comments with the raw client URLs, adds the `published` label, and closes the issue.
+4. **Twice-Daily Update & Download Sync** (`.github/workflows/check-updates.yml`): Runs twice a day (`00:00` and `12:00 UTC`, plus manual `workflow_dispatch`) to:
+   - Refresh `downloads` counts for all approved GitHub Release apps.
+   - Check each app's GitHub repository for a newer release with an `.apk` asset.
+   - Automatically download and scan new releases, check signing certificate continuity against the currently published key, and open a review issue with the scan report ready for approval.
+
+### Setup Notes
+
+- In **Settings → Actions → General → Workflow permissions**, select **Read and write permissions** so the bot can commit `apps/` metadata and comment/label issues.
+- Client apps can fetch the full store catalog from:
+  `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/apps/index.json`
+- Labels like `needs-review`, `scan-failed`, `published`, and `app-update` are created automatically by the bot. You only need to create/apply the **`approve`** (or **`approved`**) label when approving an app.
+
+### Sample `apps/index.json`
+
+```json
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-30T12:00:00Z",
+  "total_apps": 1,
+  "total_downloads": 420,
+  "apps": [
+    {
+      "package_id": "com.example.app",
+      "name": "My App",
+      "summary": "Short description",
+      "category": "Utilities",
+      "developer": "Acme",
+      "version_name": "1.2.0",
+      "version_code": 12,
+      "size_human": "8.45 MB",
+      "apk_url": "https://github.com/owner/repo/releases/download/v1.2.0/app.apk",
+      "icon_url": "https://raw.githubusercontent.com/UranophileLab/Data/master/apps/com.example.app/icon.png",
+      "downloads": 420,
+      "signature_verified": true,
+      "metadata_url": "https://raw.githubusercontent.com/UranophileLab/Data/master/apps/com.example.app/metadata.json"
+    }
+  ]
+}
+```
+
 ## Acknowledgments
 
 The report layout and section terminology were inspired by [Katastima/apkscanner](https://codeberg.org/Katastima/apkscanner). All code in this repository is independently implemented using Bash, `aapt2`/`aapt`, `apksigner`, and `openssl`, and no code or datasets from Katastima are included.
