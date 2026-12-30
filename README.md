@@ -1,4 +1,4 @@
-# APK Scanner (`apk_scan.sh`)
+# Scanner (`apk_scan.sh`)
 
 A lightweight shell script for inspecting Android APK files and reporting metadata, signature integrity, manifest verification, detected libraries, permissions, and security risk flags.
 
