@@ -80,6 +80,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 BADGING_OUT="$TMP_DIR/badging.txt"
 PERMS_OUT="$TMP_DIR/permissions.txt"
 MANIFEST_OUT="$TMP_DIR/manifest.xmltree"
+AAPT_ERR="$TMP_DIR/aapt.stderr"
 APKSIG_OUT="$TMP_DIR/apksigner.stdout"
 APKSIG_ERR="$TMP_DIR/apksigner.stderr"
 
@@ -93,14 +94,15 @@ else
 fi
 
 # Dump APK metadata, permissions, and decoded AndroidManifest.xml tree.
+: >"$AAPT_ERR"
 if [[ "$(basename "$AAPT_BIN")" == "aapt2" ]]; then
-  "$AAPT_BIN" dump badging "$APK_PATH" >"$BADGING_OUT" 2>/dev/null || true
-  "$AAPT_BIN" dump permissions "$APK_PATH" >"$PERMS_OUT" 2>/dev/null || true
-  "$AAPT_BIN" dump xmltree --file AndroidManifest.xml "$APK_PATH" >"$MANIFEST_OUT" 2>/dev/null || true
+  "$AAPT_BIN" dump badging "$APK_PATH" >"$BADGING_OUT" 2>>"$AAPT_ERR" || true
+  "$AAPT_BIN" dump permissions "$APK_PATH" >"$PERMS_OUT" 2>>"$AAPT_ERR" || true
+  "$AAPT_BIN" dump xmltree --file AndroidManifest.xml "$APK_PATH" >"$MANIFEST_OUT" 2>>"$AAPT_ERR" || true
 else
-  "$AAPT_BIN" dump badging "$APK_PATH" >"$BADGING_OUT" 2>/dev/null || true
-  "$AAPT_BIN" dump permissions "$APK_PATH" >"$PERMS_OUT" 2>/dev/null || true
-  "$AAPT_BIN" dump xmltree "$APK_PATH" AndroidManifest.xml >"$MANIFEST_OUT" 2>/dev/null || true
+  "$AAPT_BIN" dump badging "$APK_PATH" >"$BADGING_OUT" 2>>"$AAPT_ERR" || true
+  "$AAPT_BIN" dump permissions "$APK_PATH" >"$PERMS_OUT" 2>>"$AAPT_ERR" || true
+  "$AAPT_BIN" dump xmltree "$APK_PATH" AndroidManifest.xml >"$MANIFEST_OUT" 2>>"$AAPT_ERR" || true
 fi
 
 # Verify APK signature and dump PEM certificates (works for V1, V2, V3, V4).
@@ -113,6 +115,7 @@ APKSIG_STATUS=0
   "$BADGING_OUT" \
   "$PERMS_OUT" \
   "$MANIFEST_OUT" \
+  "$AAPT_ERR" \
   "$APKSIG_OUT" \
   "$APKSIG_ERR" \
   "$APKSIG_STATUS" \
@@ -126,6 +129,7 @@ import re
 import struct
 import subprocess
 import sys
+import time
 import zipfile
 
 (
@@ -133,6 +137,7 @@ import zipfile
     badging_path,
     perms_path,
     manifest_path,
+    aapt_err_path,
     apksig_out_path,
     apksig_err_path,
     apksig_status_str,
@@ -155,6 +160,7 @@ def read_text(path):
 badging = read_text(badging_path)
 perms_text = read_text(perms_path)
 manifest_tree = read_text(manifest_path)
+aapt_err = read_text(aapt_err_path)
 apksig_out = read_text(apksig_out_path)
 apksig_err = read_text(apksig_err_path)
 
@@ -170,16 +176,18 @@ m_pkg = re.search(r"^package:\s+name='([^']*)'.*?versionCode='([^']*)'.*?version
 if m_pkg:
     pkg_name, version_code, version_name = m_pkg.group(1), m_pkg.group(2), m_pkg.group(3)
 
-m_compile_sdk = re.search(r"compileSdkVersion='([^']*)'", badging)
-m_target = re.search(r"^targetSdkVersion:'([^']*)'", badging, re.M)
-if m_target:
-    target_sdk = m_target.group(1)
-elif m_compile_sdk:
-    target_sdk = m_compile_sdk.group(1)
-
 m_min = re.search(r"^(?:sdkVersion|minSdkVersion):'([^']*)'", badging, re.M)
 if m_min:
     min_sdk = m_min.group(1)
+
+target_sdk_defaulted = False
+m_target = re.search(r"^targetSdkVersion:'([^']*)'", badging, re.M)
+if m_target:
+    target_sdk = m_target.group(1)
+elif m_min:
+    # Per Android <uses-sdk> docs, omitted targetSdkVersion defaults to minSdkVersion.
+    target_sdk = min_sdk
+    target_sdk_defaulted = True
 
 m_label = re.search(r"^application-label:'([^']*)'", badging, re.M)
 if m_label and m_label.group(1):
@@ -203,6 +211,7 @@ def scheme_flag(label_regex):
 v1 = scheme_flag(r"Verified using v1 scheme \([^)]*\)")
 v2 = scheme_flag(r"Verified using v2 scheme \([^)]*\)")
 v3 = scheme_flag(r"Verified using v3 scheme \([^)]*\)")
+v3_1 = scheme_flag(r"Verified using v3\.1 scheme \([^)]*\)")
 v4 = scheme_flag(r"Verified using v4 scheme \([^)]*\)")
 
 m_signers = re.search(r"Number of signers:\s*(\d+)", apksig_out)
@@ -250,8 +259,17 @@ def parse_cert(pem_text, idx):
         )
         return res.stdout
 
+    def format_dn(raw, prefix):
+        if not raw.startswith(prefix):
+            return "Unknown"
+        body = raw[len(prefix):].strip()
+        # Split on unescaped commas
+        parts = [p.strip() for p in re.split(r"(?<!\\),", body) if p.strip()]
+        return ", ".join(reversed(parts)) if parts else body
+
     full_text = run_ssl("-text")
     subj_raw = run_ssl("-subject", "-nameopt", "RFC2253").strip()
+    issuer_raw = run_ssl("-issuer", "-nameopt", "RFC2253").strip()
     dates_raw = run_ssl("-dates")
     fp_raw = run_ssl("-fingerprint", "-sha256").strip()
 
@@ -259,13 +277,9 @@ def parse_cert(pem_text, idx):
     m_sig = re.search(r"Signature Algorithm:\s*([^\n\r]+)", full_text)
     sig_alg = map_sig_alg(m_sig.group(1)) if m_sig else "Unknown"
 
-    # Subject (RFC2253 reversed -> C=..., O=..., CN=...)
-    subject = "Unknown"
-    if subj_raw.startswith("subject="):
-        body = subj_raw[len("subject="):].strip()
-        # Split on unescaped commas
-        parts = [p.strip() for p in re.split(r"(?<!\\),", body) if p.strip()]
-        subject = ", ".join(reversed(parts)) if parts else body
+    # Subject & Issuer (RFC2253 reversed -> C=..., O=..., CN=...)
+    subject = format_dn(subj_raw, "subject=")
+    issuer = format_dn(issuer_raw, "issuer=")
 
     # Validity dates
     m_nb = re.search(r"notBefore=(.+)", dates_raw)
@@ -302,6 +316,7 @@ def parse_cert(pem_text, idx):
     return {
         "sig_alg": sig_alg,
         "subject": subject,
+        "issuer": issuer,
         "not_before": not_before,
         "not_after": not_after,
         "sha256": sha256_fp,
@@ -374,33 +389,7 @@ DANGEROUS_PERMISSIONS = {
     "android.permission.WRITE_VOICEMAIL",
 }
 
-declared_perms = set()
-for line in perms_text.splitlines():
-    m = re.search(r"uses-permission(?:[^:]*):\s*name='([^']+)'", line)
-    if m:
-        declared_perms.add(m.group(1))
-
-# Also scan manifest xmltree in case aapt2 permissions omits anything
-for m in re.finditer(r"E:\s*uses-permission(?:-sdk-23)?\b(.*?)(?=\n\s*E:|\Z)", manifest_tree, re.S):
-    mn = re.search(r':name\([^)]*\)="([^"]+)"', m.group(1))
-    if mn:
-        declared_perms.add(mn.group(1))
-
-all_perms = sorted(declared_perms)
-dangerous_found = sorted(p for p in declared_perms if p in DANGEROUS_PERMISSIONS)
-
-defined_perms = set()
-for line in perms_text.splitlines():
-    m = re.search(r"^permission:\s+([^\s]+)", line)
-    if m:
-        defined_perms.add(m.group(1))
-for m in re.finditer(r"E:\s*permission\b(.*?)(?=\n\s*E:|\Z)", manifest_tree, re.S):
-    mn = re.search(r':name\([^)]*\)="([^"]+)"', m.group(1))
-    if mn:
-        defined_perms.add(mn.group(1))
-defined_perms_list = sorted(defined_perms)
-
-# Parse manifest xmltree into a simple nested tree for flags & intent filters.
+# Parse manifest xmltree into a simple nested tree for permissions, flags & intent filters.
 def parse_xmltree(text):
     root = {"tag": "__root__", "attrs": {}, "children": [], "indent": -1}
     stack = [root]
@@ -417,6 +406,7 @@ def parse_xmltree(text):
         elif stripped.startswith("A: ") and len(stack) > 1:
             attr_part = stripped[3:]
             # e.g. http://schemas.android.com/apk/res/android:debuggable(0x0101000f)=true
+            # or   http://schemas.android.com/apk/res/android:debuggable(0x0101000f)=(type 0x12)0xffffffff (aapt)
             # or   http://schemas.android.com/apk/res/android:name(0x01010003)="foo" (Raw: "foo")
             m_attr = re.match(r"^(?:[^:=\s]+:)?([^(=:\s]+)(?:\([^)]*\))?=(.*)$", attr_part)
             if not m_attr:
@@ -425,12 +415,13 @@ def parse_xmltree(text):
             if m_attr:
                 name = m_attr.group(1)
                 val = m_attr.group(2).strip()
+                val_low = val.lower()
                 m_q = re.match(r'^"([^"]*)"', val)
                 if m_q:
                     val = m_q.group(1)
-                elif re.search(r"0xffffffff$", val, re.I) or val.lower() == "true":
+                elif val_low == "true" or re.fullmatch(r"\(type\s+0x12\)\s*0xffffffff", val_low):
                     val = "true"
-                elif re.search(r"0x0+$", val, re.I) or val.lower() == "false":
+                elif val_low == "false" or re.fullmatch(r"\(type\s+0x12\)\s*0x0+", val_low):
                     val = "false"
                 stack[-1]["attrs"][name] = val
     return root
@@ -446,6 +437,43 @@ def find_first(node, tag):
             return c
     return None
 
+manifest_node = find_first(tree, "manifest")
+app_node = find_first(manifest_node, "application") if manifest_node else None
+
+declared_perms = set()
+for line in perms_text.splitlines():
+    m = re.search(r"uses-permission(?:[^:]*):\s*name='([^']+)'", line)
+    if m:
+        declared_perms.add(m.group(1))
+
+# Also include entries from parsed manifest xmltree in case aapt2 permissions omits anything
+if manifest_node:
+    for tag in ("uses-permission", "uses-permission-sdk-23"):
+        for child in find_children(manifest_node, tag):
+            p_name = child["attrs"].get("name", "")
+            if p_name:
+                declared_perms.add(p_name)
+
+all_perms = sorted(declared_perms)
+dangerous_found = sorted(p for p in declared_perms if p in DANGEROUS_PERMISSIONS)
+
+defined_perms = set()
+for line in perms_text.splitlines():
+    m = re.search(r"^permission:\s+([^\s]+)", line)
+    if m:
+        defined_perms.add(m.group(1))
+if manifest_node:
+    for child in find_children(manifest_node, "permission"):
+        p_name = child["attrs"].get("name", "")
+        if p_name:
+            defined_perms.add(p_name)
+defined_perms_list = sorted(defined_perms)
+
+try:
+    target_sdk_int = int(target_sdk)
+except ValueError:
+    target_sdk_int = 0
+
 # Dangerous manifest application flags
 DANGEROUS_FLAGS_CHECK = {
     "debuggable": "android:debuggable=true",
@@ -457,19 +485,24 @@ DANGEROUS_FLAGS_CHECK = {
 }
 
 dangerous_flags = []
-manifest_node = find_first(tree, "manifest")
-app_node = find_first(manifest_node, "application") if manifest_node else None
 if app_node:
+    attrs = app_node["attrs"]
     for attr_key, label in DANGEROUS_FLAGS_CHECK.items():
-        if app_node["attrs"].get(attr_key) == "true":
+        if attrs.get(attr_key) == "true":
             dangerous_flags.append(label)
+    # Implicit Android defaults when omitted from <application>
+    if "allowBackup" not in attrs:
+        dangerous_flags.append("android:allowBackup=true (default)")
+    if "usesCleartextTraffic" not in attrs and 0 < target_sdk_int <= 27:
+        if attrs.get("networkSecurityConfig"):
+            dangerous_flags.append("android:usesCleartextTraffic=true (default for targetSdk<=27; check networkSecurityConfig)")
+        else:
+            dangerous_flags.append("android:usesCleartextTraffic=true (default for targetSdk<=27)")
 
-# Dangerous intent filters on unprotected exported components
+# Dangerous intent filters on exported components
 SENSITIVE_ACTIONS = {
     "android.provider.Telephony.SMS_RECEIVED",
-    "android.provider.Telephony.SMS_DELIVER",
     "android.provider.Telephony.WAP_PUSH_RECEIVED",
-    "android.provider.Telephony.WAP_PUSH_DELIVER",
     "android.intent.action.NEW_OUTGOING_CALL",
     "android.intent.action.PHONE_STATE",
     "android.intent.action.BOOT_COMPLETED",
@@ -479,15 +512,17 @@ SENSITIVE_ACTIONS = {
     "android.intent.action.PACKAGE_REPLACED",
     "android.intent.action.MY_PACKAGE_REPLACED",
     "android.intent.action.PROCESS_TEXT",
+}
+
+# Android requires android:permission on valid declarations of these high-risk components,
+# so flag them even when a permission attribute is present.
+PERMISSION_REQUIRED_SENSITIVE_ACTIONS = {
+    "android.provider.Telephony.SMS_DELIVER",
+    "android.provider.Telephony.WAP_PUSH_DELIVER",
     "android.app.action.DEVICE_ADMIN_ENABLED",
     "android.accessibilityservice.AccessibilityService",
     "android.service.notification.NotificationListenerService",
 }
-
-try:
-    target_sdk_int = int(target_sdk)
-except ValueError:
-    target_sdk_int = 0
 
 dangerous_filters = []
 if app_node:
@@ -502,9 +537,7 @@ if app_node:
                 continue
             if exported_attr is None and target_sdk_int >= 31:
                 continue
-            # Protected by a permission attribute -> skip as non-open
-            if comp["attrs"].get("permission"):
-                continue
+            has_permission = bool(comp["attrs"].get("permission"))
 
             for flt in intent_filters:
                 actions = [a["attrs"].get("name", "") for a in find_children(flt, "action")]
@@ -512,10 +545,12 @@ if app_node:
                 datas = find_children(flt, "data")
 
                 for act in actions:
-                    if act in SENSITIVE_ACTIONS:
+                    if act in PERMISSION_REQUIRED_SENSITIVE_ACTIONS:
+                        dangerous_filters.append(f"{comp_name} ({act})")
+                    elif act in SENSITIVE_ACTIONS and not has_permission:
                         dangerous_filters.append(f"{comp_name} ({act})")
 
-                if "android.intent.category.BROWSABLE" in categories:
+                if not has_permission and "android.intent.category.BROWSABLE" in categories:
                     # Android merges all <data> tags in an <intent-filter>.
                     schemes = [d["attrs"].get("scheme", "") for d in datas if d["attrs"].get("scheme")]
                     hosts = [d["attrs"].get("host", "") for d in datas if d["attrs"].get("host")]
@@ -535,8 +570,10 @@ SIGNING_BLOCK_IDS = {
     0x1B93AD61: "APK Signature Scheme v3.1",
     0x42726577: "Verity Padding",
     0x504B4453: "Dependency Info (Play Metadata)",
-    0x2146444E: "Source Stamp v1",
+    0x2146444E: "Google Play Frosting",
+    0x2B09189E: "Source Stamp v1",
     0x6DFF800D: "Source Stamp v2",
+    0x881155FF: "VasDolly v2 Channel Block",
     0x71777777: "Channel/Custom Block",
 }
 
@@ -568,6 +605,9 @@ def verify_signing_block(path):
 
             cd_offset = struct.unpack_from("<I", tail, eocd_rel + 16)[0]
             result["cd_offset"] = cd_offset
+            if cd_offset == 0xFFFFFFFF:
+                result["error"] = "ZIP64 archive not supported for signing block parsing"
+                return result
             if cd_offset < 32 or cd_offset > file_size:
                 return result
 
@@ -767,6 +807,12 @@ def verify_manifest(path, raw_tree, manifest_el, app_el, pkg, v_code, v_name, t_
             passed += 1
 
     info.append(f"META-INF/MANIFEST.MF: {'Present' if jar_manifest_present else 'Absent (V2/V3-only APK)'}")
+    if target_sdk_defaulted:
+        info.append(f"targetSdkVersion omitted in manifest; defaulted to minSdkVersion ({min_sdk})")
+    if aapt_err.strip():
+        err_preview = "; ".join(line.strip() for line in aapt_err.splitlines() if line.strip())
+        if err_preview:
+            warnings.append(f"aapt stderr: {err_preview}")
 
     if errors:
         status = "Failed"
@@ -826,31 +872,29 @@ def detect_libraries(path, app_el):
         ("libsecexe", "Packer / anti-tamper library"),
         ("libsgmain", "Packer / security wrapper library"),
         ("libtersafe", "Anti-cheat / invasive protection library"),
-        ("libssl", "Bundled native OpenSSL/TLS library"),
-        ("libcrypto", "Bundled native crypto library"),
     ]
 
     # Rules for offending META-INF/*.version artifacts (lowercase name regex -> reason)
     OFFENDING_META_RULES = [
         (r"leakcanary", "Debug memory-leak tool shipped in APK"),
         (r"chucker", "Debug HTTP inspector shipped in APK"),
-        (r"stetho", "Debug inspection bridge shipped in APK"),
-        (r"flipper", "Debug inspection tool shipped in APK"),
-        (r"pandora", "Debug inspection tool shipped in APK"),
-        (r"hyperion", "Debug inspection tool shipped in APK"),
+        (r"(?:^|[._-])stetho(?:[._-]|$)", "Debug inspection bridge shipped in APK"),
+        (r"(?:^|[._-])flipper(?:[._-]|$)", "Debug inspection tool shipped in APK"),
+        (r"(?:^|[._-])pandora(?:[._-]|$)", "Debug inspection tool shipped in APK"),
+        (r"(?:^|[._-])hyperion(?:[._-]|$)", "Debug inspection tool shipped in APK"),
         (r"android\.support\.", "Deprecated legacy Support Library"),
         (r"play-services-ads", "Advertising / tracking SDK"),
         (r"audience-network", "Advertising / tracking SDK"),
         (r"unity-ads", "Advertising / tracking SDK"),
         (r"applovin", "Advertising / tracking SDK"),
         (r"ironsource", "Advertising / tracking SDK"),
-        (r"vungle", "Advertising / tracking SDK"),
+        (r"(?:^|[._-])vungle(?:[._-]|$)", "Advertising / tracking SDK"),
         (r"appsflyer", "Attribution / tracking SDK"),
-        (r"adjust", "Attribution / tracking SDK"),
+        (r"(?:^|[._-])adjust(?:[._-]|$)", "Attribution / tracking SDK"),
         (r"mixpanel", "Analytics / tracking SDK"),
         (r"amplitude", "Analytics / tracking SDK"),
         (r"onesignal", "Push / tracking SDK"),
-        (r"facebook", "Meta/Facebook SDK"),
+        (r"(?:^|[._-])facebook(?:[._-]|$)", "Meta/Facebook SDK"),
     ]
 
     # DEX byte-signature rules for notable/offending SDKs
@@ -882,7 +926,6 @@ def detect_libraries(path, app_el):
             names = zf.namelist()
             dex_files = []
             for entry in names:
-                low = entry.lower()
                 # Native libraries
                 if entry.startswith("lib/") and entry.endswith(".so"):
                     parts = entry.split("/")
@@ -921,7 +964,7 @@ def detect_libraries(path, app_el):
                     artifact = os.path.basename(entry)[:-len(".version")]
                     try:
                         ver = zf.read(entry).decode("utf-8", errors="replace").strip()
-                    except OSError:
+                    except (OSError, zipfile.BadZipFile, RuntimeError):
                         ver = "unknown"
                     meta_libs[artifact] = ver
                     if artifact.startswith("androidx.compose"):
@@ -950,7 +993,7 @@ def detect_libraries(path, app_el):
                     break
                 try:
                     data = zf.read(dex_name)
-                except OSError:
+                except (OSError, zipfile.BadZipFile, RuntimeError):
                     continue
                 still_pending = []
                 for sig, label, reason in pending_dex:
@@ -973,7 +1016,7 @@ def detect_libraries(path, app_el):
 libs_info = detect_libraries(apk_path, app_node)
 
 # Compute total scan duration right before printing.
-end_ms = int(__import__("time").time() * 1000)
+end_ms = int(time.time() * 1000)
 duration_ms = max(0, end_ms - start_ms)
 
 # --- Output Report ---
@@ -986,10 +1029,10 @@ print(f"File SHA-256: {file_sha256}")
 print(f"Scan Duration: {duration_ms} ms")
 
 print("🔒 Signature & Integrity")
-print(f"Verified by apksig: {'Verified' if verified else 'Not Verified'}")
+print(f"Verified by apksigner: {'Verified' if verified else 'Not Verified'}")
 print(f"Number of certificates: {num_certs}")
 mark = lambda ok: "✅" if ok else "❌"
-print(f"V1 Scheme: {mark(v1)} | V2 Scheme: {mark(v2)} | V3 Scheme: {mark(v3)} | V4 Scheme: {mark(v4)}")
+print(f"V1 Scheme: {mark(v1)} | V2 Scheme: {mark(v2)} | V3 Scheme: {mark(v3)} | V3.1 Scheme: {mark(v3_1)} | V4 Scheme: {mark(v4)}")
 
 print("Android Signing Block Verification")
 if sig_block["present"]:
@@ -1006,10 +1049,14 @@ if sig_block["present"]:
             mismatches.append("V2 block present but not verified by apksigner")
         if (0xF05368C0 in block_ids) and not v3:
             mismatches.append("V3 block present but not verified by apksigner")
+        if (0x1B93AD61 in block_ids) and not v3_1:
+            mismatches.append("V3.1 block present but not verified by apksigner")
         if v2 and (0x7109871A not in block_ids):
             mismatches.append("V2 verified by apksigner but block missing")
         if v3 and (0xF05368C0 not in block_ids):
             mismatches.append("V3 verified by apksigner but block missing")
+        if v3_1 and (0x1B93AD61 not in block_ids):
+            mismatches.append("V3.1 verified by apksigner but block missing")
         if sig_block.get("duplicate_ids"):
             mismatches.append(f"Duplicate block IDs: {', '.join(sig_block['duplicate_ids'])}")
         if sig_block.get("gap_bytes"):
@@ -1035,6 +1082,8 @@ for idx, cert in enumerate(certs, start=1):
     print(f"Key Algorithm Name: {cert['sig_alg']}")
     print("Subject:")
     print(cert["subject"])
+    print("Issuer:")
+    print(cert["issuer"])
     print(f"Not Before: {cert['not_before']}")
     print(f"Not After: {cert['not_after']}")
     print(f"SHA-256: {cert['sha256']}")
